@@ -1,0 +1,518 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 99a50b1..abdbe04 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2412,7 +2412,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if ((adapt_lo > 0 && n_eff[seq_id] > 0 ? n_eff[seq_id] : params.n_max) <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2462,14 +2462,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             if (dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
+             }
++            last_n[seq_id] = (int) dp.result->size();
+         }
+     }
+ 
++    // moe-lab H27: draft length adapts per sequence between LLAMA_MTP_ADAPT (lower bound) and n_max:
++    // +1 when the whole draft was accepted, -1 when none was. Off (fixed n_max) when the env var is unset.
++    const int adapt_lo = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? std::max(1, atoi(e)) : 0; }();
++    std::vector<int> n_eff = std::vector<int>(64, 0);
++    std::vector<int> last_n = std::vector<int>(64, 0);
++
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+ 
++        if (adapt_lo > 0 && seq_id < (llama_seq_id) n_eff.size() && last_n[seq_id] > 0) {
++            int & n = n_eff[seq_id];
++            if (n == 0) {
++                n = params.n_max;
++            }
++            if (n_accepted >= last_n[seq_id]) {
++                n = std::min(n + 1, (int) params.n_max);
++            } else if (n_accepted == 0) {
++                n = std::max(n - 1, adapt_lo);
++            }
++        }
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..ea7e015 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -153,7 +153,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
+     return use_mul_mat_vec_f;
+ }
+ 
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++// gate_glu: the caller fuses a plain gate + up + GLU, the only pattern also allowed with 2 to 4 tokens (moe-lab)
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool gate_glu) {
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+@@ -172,7 +173,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+         return false;
+     }
+     //we only support fusion for ncols_dst = 1
+-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
++    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 && !(gate_glu && ggml_cuda_mmvq_fuse_multi(src0->type, dst->ne[1]))) {
+         return false;
+     }
+ 
+@@ -1120,7 +1121,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+ 
+         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
+-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
++            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up, true);
+             int out_nodes[] = { node_idx + 2 };
+             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+         }
+@@ -2397,7 +2398,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate->src[0];
+                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index 5756178..ed800df 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -24,7 +24,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+                                           const bool          check_inputs = false);
+ 
+ // whether a mat-vec node can use the fused MMVQ path
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool gate_glu = false);
+ 
+ // try and fuse nodes starting at node i and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 519b7f4..8270c16 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -104,6 +104,18 @@ static __global__ void k_get_rows_float(
+     }
+ }
+ 
++// moe-lab: rows of a single element (a gather of scalars): one thread per index instead of one block per row
++template<typename src0_t, typename dst_t>
++static __global__ void k_get_rows_scalar(
++        const src0_t * src0, const int32_t * src1, dst_t * dst, const int64_t ne10, const size_t nb01, const size_t s10, const size_t s1) {
++    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
++    if (i >= ne10) {
++        return;
++    }
++    const int i01 = src1[i*s10];
++    dst[i*s1] = ggml_cuda_cast<dst_t>(*(const src0_t *)((const char *) src0 + i01*nb01));
++}
++
+ template<typename dst_t>
+ static __global__ void k_get_rows_float_vec(
+         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
+@@ -257,6 +269,12 @@ static void get_rows_cuda_float(
+     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
+     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+ 
++    // moe-lab: with one element per row the generic launch has ne10 blocks of one busy thread each (703 us for 248k rows)
++    if (ne00 == 1 && ne11*ne12 == 1) {
++        k_get_rows_scalar<src0_t, dst_t><<<(ne10 + 255)/256, 256, 0, stream>>>(src0_d, src1_d, dst_d, ne10, nb01, s10, s1);
++        return;
++    }
++
+     if constexpr (std::is_same<src0_t, dst_t>::value) {
+         constexpr int VEC = 16 / sizeof(dst_t);
+         const int64_t ne00v = ne00 / VEC;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index dae89f5..4dc1ed1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2499,6 +2499,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ }
+ 
+ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
++    // moe-lab H28: one cached CUDA graph per batch size (ne[1] of the first node), so alternating
++    // verify sizes (adaptive draft length, p-min) stop recapturing. Offsets < sizeof(ggml_tensor) cannot collide.
++    if (getenv("LLAMA_CUDA_GRAPH_KEY_BY_SIZE")) {
++        return (const char *) cgraph->nodes[0] + (cgraph->nodes[0]->ne[1] & 63);
++    }
+     return cgraph->nodes[0];
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 62ac0ce..1342410 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -628,7 +628,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     as.fills.push_back(dst);
+ 
+     // the result is the list, in place
+-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
++    // moe-lab: blocks of the copy, LLAMA_CACHE_FILL_BLOCKS to measure (default CUDA_CACHE_FILL_BLOCKS)
++    static const int fill_blocks = [] {
++        const char * env = getenv("LLAMA_CACHE_FILL_BLOCKS");
++        return env != nullptr && atoi(env) > 0 ? atoi(env) : CUDA_CACHE_FILL_BLOCKS;
++    }();
++    const ggml_cuda_kernel_launch_params launch_params(dim3(fill_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+     ggml_cuda_kernel_launch(cache_fill, launch_params,
+         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+ }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index fe0c4d3..ee30c54 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -345,6 +345,11 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+     return MMVQ_MAX_BATCH_SIZE;
+ }
+ 
++bool ggml_cuda_mmvq_fuse_multi(enum ggml_type type, int64_t ncols_dst) {
++    static const bool enabled = getenv("LLAMA_MMVQ_FUSE_MULTI") != nullptr;
++    return enabled && type == GGML_TYPE_Q8_0 && ncols_dst >= 2 && ncols_dst <= 4;
++}
++
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     if (!ggml_is_quantized(type)) {
+         return false;
+@@ -515,7 +520,16 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ #endif
+ }
+ 
++// moe-lab: with ncols_dst > 1 the two flags select the multi-token variants (see mmvq_multi_variant):
++//   small_k     = short rows: 1 warp and MMVQ_SHORT_ROWS_PER_BLOCK rows per block
++//   halve_iters = few rows:   1 row per block
++// Both keep which lane sums which elements and in which order, so the result is bit-identical to the baseline.
++#define MMVQ_SHORT_ROWS_PER_BLOCK 4
++
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
++    if (ncols_dst > 1 && small_k) {
++        return 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+@@ -682,7 +696,13 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+     }
+ }
+ 
+-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
++static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1, bool few_rows = false) {
++    if (ncols_dst > 1 && small_k) {
++        return MMVQ_SHORT_ROWS_PER_BLOCK;
++    }
++    if (ncols_dst > 1 && few_rows) {
++        return 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_RDNA2) {
+         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
+             case 2:
+@@ -777,7 +797,7 @@ static __global__ void mul_mat_vec_q(
+     constexpr int vdr = get_vdr_mmvq(type);
+     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, halve_iters);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+@@ -1233,7 +1253,7 @@ static std::pair<dim3, dim3> calc_launch_params(
+         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
+         const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
+     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, halve_iters);
+     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
+     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
+     const dim3 block_dims(warp_size, nwarps, 1);
+@@ -1252,7 +1272,7 @@ static void mul_mat_vec_q_switch_fusion(
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-    if constexpr (c_ncols_dst == 1) {
++    if constexpr (c_ncols_dst == 1 || (type == GGML_TYPE_Q8_0 && c_ncols_dst <= 4)) { // moe-lab: see ggml_cuda_mmvq_fuse_multi
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+@@ -1418,6 +1438,39 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return;
+     }
+ 
++    // moe-lab: 2 to 4 tokens (MTP verification). Off unless the env vars are set:
++    //   LLAMA_MMVQ_SHORT_K=N   (1..4) short-row variant when a row fits in N one-warp iterations, which is
++    //                          also at most one iteration of the 4-warp baseline, so the lane sums match
++    //   LLAMA_MMVQ_FEW_ROWS=N  one row per block when the matrix has at most N rows
++    static const int env_short_k  = [] { const char * e = getenv("LLAMA_MMVQ_SHORT_K");  return e ? atoi(e) : 0; }();
++    static const int env_few_rows = [] { const char * e = getenv("LLAMA_MMVQ_FEW_ROWS"); return e ? atoi(e) : 0; }();
++    const auto launch_multi = [&](auto ncols_tag) {
++        const auto go = [&](auto small_k_tag, auto few_rows_tag) {
++            constexpr int  c_ncols_dst = decltype(ncols_tag)::value;
++            constexpr bool c_small_k   = decltype(small_k_tag)::value;
++            constexpr bool c_few_rows  = decltype(few_rows_tag)::value;
++            const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, c_small_k, c_few_rows);
++            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_few_rows>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                 dims.first, dims.second, 0, ids_stride, stream);
++        };
++        // ponytail: only Q8_0 compiles the variants (the type measured, it keeps the kernel count down); widen if it pays off
++        if constexpr (type == GGML_TYPE_Q8_0) {
++            const int baseline_nwarps = calc_nwarps(type, decltype(ncols_tag)::value, table_id);
++            if (env_short_k > 0 && baseline_nwarps == 4 && blocks_per_row_x <= std::min(env_short_k, 4) * blocks_per_iter_1warp &&
++                    nrows_x % MMVQ_SHORT_ROWS_PER_BLOCK == 0) {
++                go(std::true_type{}, std::false_type{});
++                return;
++            }
++            if (env_few_rows > 0 && nrows_x <= env_few_rows) {
++                go(std::false_type{}, std::true_type{});
++                return;
++            }
++        }
++        go(std::false_type{}, std::false_type{});
++    };
++
+     switch (ncols_dst) {
+         case 1: {
+             // static, else MSVC lambda capture breaks the constexpr uses below
+@@ -1450,30 +1503,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                 launch(std::false_type{}, std::false_type{});
+             }
+         } break;
+-        case 2: {
+-            constexpr int c_ncols_dst = 2;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
+-        } break;
+-        case 3: {
+-            constexpr int c_ncols_dst = 3;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
+-        } break;
+-        case 4: {
+-            constexpr int c_ncols_dst = 4;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
+-        } break;
++        case 2:
++            launch_multi(std::integral_constant<int, 2>{});
++            break;
++        case 3:
++            launch_multi(std::integral_constant<int, 3>{});
++            break;
++        case 4:
++            launch_multi(std::integral_constant<int, 4>{});
++            break;
+         case 5: {
+             constexpr int c_ncols_dst = 5;
+             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+@@ -1692,7 +1730,8 @@ void ggml_cuda_mul_mat_vec_q(
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+-        GGML_ASSERT(  ids || dst->ne[1] == 1);
++        GGML_ASSERT(  ids || dst->ne[1] == 1 ||
++            (ggml_cuda_mmvq_fuse_multi(src0->type, dst->ne[1]) && fusion->gate && !fusion->x_bias && !fusion->gate_bias));
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 0fbe23d..ad6db48 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -5,6 +5,10 @@
+ 
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+ 
++// moe-lab: gate + up + GLU fused in one MMVQ launch for 2 to 4 tokens (MTP verification) as well.
++// Off unless LLAMA_MMVQ_FUSE_MULTI is set; only for the types that compile the kernel (Q8_0).
++bool ggml_cuda_mmvq_fuse_multi(enum ggml_type type, int64_t ncols_dst);
++
+ // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
+ // based on the quantization type and GPU architecture (compute capability).
+ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4afe7ca..b224a4c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -32,6 +32,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
++#include <atomic>
++#include <fstream>
++#include <thread>
+ #include <functional>
+ #include <map>
+ #include <numeric>
+@@ -2221,6 +2224,109 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    // moe-lab: draft-only output head over a token subset, see output_draft in llama-model.h
++    if (const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB"); path != nullptr && *path != '\0' && output != nullptr) {
++        const int64_t n_vocab_out = output->ne[1];
++        std::vector<int32_t> ids;
++        {
++            std::ifstream fin(path);
++            int64_t id;
++            while (fin >> id) {
++                if (id >= 0 && id < n_vocab_out) {
++                    ids.push_back((int32_t) id);
++                }
++            }
++        }
++        std::sort(ids.begin(), ids.end());
++        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++        if (ids.empty()) {
++            throw std::runtime_error(std::string("LLAMA_MTP_DRAFT_VOCAB: no token ids in ") + path);
++        }
++        const int64_t K   = (int64_t) ids.size();
++        const size_t  row = ggml_row_size(output->type, output->ne[0]);
++        ggml_init_params ip = { 3*ggml_tensor_overhead(), nullptr, true };
++        ggml_context * dctx = ggml_init(ip); // ponytail: context and buffer live as long as the process, never freed
++        output_draft      = ggml_new_tensor_2d(dctx, output->type, output->ne[0], K);
++        output_draft_inv  = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, n_vocab_out);
++        output_draft_mask = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, n_vocab_out);
++        ggml_set_name(output_draft, "output_draft.weight");
++        ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, ggml_backend_buffer_get_type(output->buffer));
++        if (dbuf == nullptr) {
++            throw std::runtime_error("LLAMA_MTP_DRAFT_VOCAB: failed to allocate the draft head");
++        }
++        ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        std::vector<uint8_t> all(ggml_nbytes(output));
++        ggml_backend_tensor_get(output, all.data(), 0, all.size());
++        std::vector<uint8_t> sub(K*row);
++        std::vector<int32_t> inv(n_vocab_out, (int32_t) K);
++        std::vector<float>   mask(n_vocab_out, -INFINITY);
++        for (int64_t k = 0; k < K; ++k) {
++            memcpy(sub.data() + k*row, all.data() + (size_t) ids[k]*row, row);
++            inv[ids[k]]  = (int32_t) k;
++            mask[ids[k]] = 0.0f;
++        }
++        ggml_backend_tensor_set(output_draft,      sub.data(),  0, sub.size());
++        ggml_backend_tensor_set(output_draft_inv,  inv.data(),  0, inv.size()*sizeof(int32_t));
++        ggml_backend_tensor_set(output_draft_mask, mask.data(), 0, mask.size()*sizeof(float));
++        LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens (%.1f MiB instead of %.1f MiB), from %s\n", __func__,
++            (long long) K, (long long) n_vocab_out, sub.size()/1024.0/1024.0, ggml_nbytes(output)/1024.0/1024.0, path);
++    }
++
++    // moe-lab H26: full-vocab copy of the output head in a lighter quantization, used only by the MTP draft
++    if (const char * tname = getenv("LLAMA_MTP_DRAFT_QTYPE"); tname != nullptr && *tname != '\0' && output != nullptr && output_draft == nullptr) {
++        ggml_type qt = GGML_TYPE_COUNT;
++        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++            const char * n = ggml_type_name((ggml_type) t);
++            if (n != nullptr && ggml_is_quantized((ggml_type) t) && std::equal(n, n + strlen(n) + 1, tname, tname + strlen(tname) + 1,
++                    [](char a, char b) { return tolower((unsigned char) a) == tolower((unsigned char) b); })) {
++                qt = (ggml_type) t;
++            }
++        }
++        const ggml_type_traits * tr = ggml_get_type_traits(output->type);
++        if (qt == GGML_TYPE_COUNT || ggml_quantize_requires_imatrix(qt) || tr->to_float == nullptr) {
++            throw std::runtime_error(std::string("LLAMA_MTP_DRAFT_QTYPE: cannot requantize the output head to ") + tname);
++        }
++        const int64_t n_per_row = output->ne[0];
++        const int64_t n_rows    = output->ne[1];
++        const size_t  row_src   = ggml_row_size(output->type, n_per_row);
++        const size_t  row_dst   = ggml_row_size(qt, n_per_row);
++        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
++        ggml_context * dctx = ggml_init(ip); // ponytail: context and buffer live as long as the process, never freed
++        output_draft_q = ggml_new_tensor_2d(dctx, qt, n_per_row, n_rows);
++        ggml_set_name(output_draft_q, "output_draft_q.weight");
++        ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, ggml_backend_buffer_get_type(output->buffer));
++        if (dbuf == nullptr) {
++            throw std::runtime_error("LLAMA_MTP_DRAFT_QTYPE: failed to allocate the draft head");
++        }
++        ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        const int64_t t_start = ggml_time_ms();
++        std::vector<uint8_t> src(ggml_nbytes(output));
++        ggml_backend_tensor_get(output, src.data(), 0, src.size());
++        std::vector<uint8_t> dst(n_rows*row_dst);
++        ggml_quantize_init(qt);
++        // ponytail: requantized on every load (a few seconds); cache it on disk if this goes to production
++        const int64_t chunk = 256;
++        std::atomic<int64_t> next{0};
++        std::vector<std::thread> workers;
++        for (unsigned w = 0; w < std::max(1u, std::thread::hardware_concurrency()); ++w) {
++            workers.emplace_back([&] {
++                std::vector<float> f32(chunk*n_per_row);
++                for (int64_t r = next.fetch_add(chunk); r < n_rows; r = next.fetch_add(chunk)) {
++                    const int64_t n = std::min(chunk, n_rows - r);
++                    tr->to_float(src.data() + r*row_src, f32.data(), n*n_per_row);
++                    ggml_quantize_chunk(qt, f32.data(), dst.data() + r*row_dst, 0, n, n_per_row, nullptr);
++                }
++            });
++        }
++        for (auto & w : workers) {
++            w.join();
++        }
++        ggml_backend_tensor_set(output_draft_q, dst.data(), 0, dst.size());
++        LLAMA_LOG_INFO("%s: MTP draft head requantized %s -> %s (%.1f MiB instead of %.1f MiB) in %lld ms\n", __func__,
++            ggml_type_name(output->type), ggml_type_name(qt), dst.size()/1024.0/1024.0, src.size()/1024.0/1024.0,
++            (long long) (ggml_time_ms() - t_start));
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 57ac31f..67f8496 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -861,6 +861,13 @@ struct llama_model {
+     struct ggml_tensor * output_b        = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
++    // moe-lab: output head of the MTP draft over a token subset (LLAMA_MTP_DRAFT_VOCAB, a file of token ids).
++    // The target still verifies with the full head, so greedy output does not change; only draft acceptance can.
++    struct ggml_tensor * output_draft      = nullptr; // [n_embd, K], rows of output
++    struct ggml_tensor * output_draft_inv  = nullptr; // [n_vocab] i32: row in the subset, K for the other tokens
++    struct ggml_tensor * output_draft_mask = nullptr; // [n_vocab] f32: 0 in the subset, -inf for the other tokens
++    struct ggml_tensor * output_draft_q    = nullptr; // [n_embd, n_vocab]: output requantized lighter (LLAMA_MTP_DRAFT_QTYPE), draft only
++
+     // NextN/MTP model-level projections
+     struct ggml_tensor * nextn_proj_pre  = nullptr;
+     struct ggml_tensor * nextn_proj_post = nullptr;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index c907e0f..fe9dca6 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -691,7 +691,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    if (model.output_draft) {
++        // moe-lab: logits over the token subset only, scattered back to the vocab; the others are -inf
++        ggml_tensor * sub = build_lora_mm(model.output_draft, cur);             // [K, n_tokens]
++        sub = ggml_cont(ctx0, ggml_transpose(ctx0, sub));                         // [n_tokens, K]
++        sub = ggml_pad(ctx0, sub, 0, 1, 0, 0);                                    // [n_tokens, K+1], row K is 0
++        cur = ggml_get_rows(ctx0, sub, model.output_draft_inv);                  // [n_tokens, n_vocab]
++        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));                         // [n_vocab, n_tokens]
++        cur = ggml_add(ctx0, cur, model.output_draft_mask);
++    } else if (model.output_draft_q) {
++        cur = build_lora_mm(model.output_draft_q, cur); // moe-lab H26: same vocab, lighter weights
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
